@@ -123,6 +123,18 @@ public:
         return ctx;
     }
 
+    // Whether board-level battery power-save sleep (e.g. CoreS3 PowerSaveTimer
+    // after 60s idle) may invoke Display::SetPowerSaveMode(true) -> SetEmotion("sleepy").
+    // Must strictly follow ResolveIdleEmotion(): forbidden while ambient_wake,
+    // Bilibili music, an open audio channel, or thinking/MCP busy state is active.
+    bool ShouldAllowPowerSaveSleepEmotion(int64_t now_ms, bool is_music_active_or_pending,
+                                          bool audio_channel_opened,
+                                          bool ambient_wake_active) const {
+        const IdleEmotionContext ctx = BuildContext(now_ms, is_music_active_or_pending,
+                                                    audio_channel_opened, ambient_wake_active);
+        return std::string_view(ResolveIdleEmotion(ctx)) == "sleepy";
+    }
+
     const char* Evaluate(int64_t now_ms, bool is_music_active_or_pending,
                          bool audio_channel_opened, bool ambient_wake_active) {
         if (response_pending_ && response_pending_since_ms_ >= 0 &&

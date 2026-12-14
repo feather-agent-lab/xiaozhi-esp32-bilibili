@@ -648,6 +648,45 @@ static void TestTouchConfigVersionedMigrationAndGraceResolver() {
     assert(r4.long_press_ms == 1800);
 }
 
+static void TestPushToTalkHoldAcrossWsDisconnectNoFalseRetrigger() {
+    // Regression for 2.5.0.21 Fix #1:
+    // If WS disconnects mid-PTT while the child's finger stays held on the screen,
+    // Application returns to Idle and clears manual_listen_hold_active_. CoreS3TouchGuard
+    // MUST NOT falsely re-trigger kPttStart while the finger stays down, MUST cleanly
+    // emit kPttCommit/kPttCancel on release (which are safe no-ops in Idle), and MUST
+    // allow a fresh press immediately after release.
+    CoreS3TouchGuard guard(TouchChatMode::kPushToTalk, 1500, 20, 18);
+
+    // 1. Long hold (> 350 ms) across disconnect -> kPttCommit on release -> fresh press works.
+    assert(guard.Update(1, 160, 120, 1000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 1120, false) == TouchAction::kPttStart);
+    assert(guard.IsPttActive());
+
+    // WS disconnects at t=1500 while finger remains held continuously until t=3000.
+    for (int64_t t = 1140; t <= 3000; t += 20) {
+        assert(guard.Update(1, 160, 120, t, false) == TouchAction::kNone);
+    }
+    assert(guard.IsPttActive());
+
+    // Finger lifts at t=3020 -> release debounce (80 ms) -> kPttCommit.
+    assert(ReleaseFullyXY(guard, 160, 120, 3020, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+
+    // Fresh press after release works cleanly.
+    assert(guard.Update(1, 160, 120, 3300, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 3420, false) == TouchAction::kPttStart);
+    assert(guard.IsPttActive());
+
+    // 2. Short hold (< 350 ms) across disconnect -> kPttCancel on release -> fresh press works.
+    // Release at t=3560 (140 ms held after kPttStart, < 350 ms minimum hold).
+    assert(ReleaseFullyXY(guard, 160, 120, 3560, false) == TouchAction::kPttCancel);
+    assert(!guard.IsPttActive());
+
+    // Next fresh press still triggers cleanly.
+    assert(guard.Update(1, 160, 120, 3800, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 3920, false) == TouchAction::kPttStart);
+}
+
 int main() {
     TestModeParsingAndClamping();
     TestLongPressWithReleaseDebounceAndHintCooldown();
@@ -660,6 +699,7 @@ int main() {
     TestPushToTalkMultiTouchAndMaxHoldAndModeSwitch();
     TestMusicInterruptOnlyFullMatrix();
     TestTouchConfigVersionedMigrationAndGraceResolver();
+    TestPushToTalkHoldAcrossWsDisconnectNoFalseRetrigger();
     std::printf("CoreS3TouchGuard host tests passed!\n");
     return 0;
 }

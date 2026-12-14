@@ -136,11 +136,20 @@ private:
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
         power_save_timer_->OnEnterSleepMode([this]() {
-            GetDisplay()->SetPowerSaveMode(true);
+            auto& app = Application::GetInstance();
+            // Respect IdleEmotionPolicy on battery idle: never force sleepy.gif via
+            // Display::SetPowerSaveMode(true) while ambient_wake, music, open channel,
+            // or thinking/MCP busy is active; keep backlight dimming for power saving.
+            if (app.CanUsePowerSaveSleepEmotion()) {
+                GetDisplay()->SetPowerSaveMode(true);
+            } else {
+                app.Schedule([&app]() { app.RefreshIdleEmotion(/*force=*/true); });
+            }
             GetBacklight()->SetBrightness(10);
         });
         power_save_timer_->OnExitSleepMode([this]() {
-            GetDisplay()->SetPowerSaveMode(false);
+            auto& app = Application::GetInstance();
+            app.Schedule([&app]() { app.RefreshIdleEmotion(/*force=*/true); });
             GetBacklight()->RestoreBrightness();
         });
         power_save_timer_->OnShutdownRequest([this]() { pmic_->PowerOff(); });

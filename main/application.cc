@@ -275,6 +275,7 @@ void Application::Run() {
                 idle_emotion_policy_.OnError();
             }
             AbortAmbientForPreemption();
+            ClearManualListenHoldIfMatching(active_manual_listen_gen_);
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
             }
@@ -794,6 +795,11 @@ void Application::InitializeProtocol() {
                 // closed socket (e.g., ambient preemption immediately starting PTT).
                 return;
             }
+            // Clear any active/stale manual listening hold belonging to the closed session
+            // BEFORE syncing ambient environment so an unpaired StartListening() + sudden
+            // WS disconnect never permanently suppresses ambient_wake. Any newer concurrent
+            // StartListening() increments manual_listen_generation_ and is preserved.
+            ClearManualListenHoldIfMatching(active_manual_listen_gen_);
             {
                 std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
                 idle_emotion_policy_.OnChannelClosed();
@@ -1082,21 +1088,41 @@ void Application::DismissAlert() {
 void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT); }
 
 void Application::StartListening() {
-    manual_listen_hold_active_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(manual_listen_mutex_);
+        ++manual_listen_generation_;
+        manual_listen_hold_active_.store(true, std::memory_order_release);
+    }
     xEventGroupClearBits(event_group_, MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_CANCEL_LISTENING);
     xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING);
 }
 
 void Application::StopListening() {
-    manual_listen_hold_active_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(manual_listen_mutex_);
+        manual_listen_hold_active_.store(false, std::memory_order_release);
+    }
     xEventGroupClearBits(event_group_, MAIN_EVENT_START_LISTENING | MAIN_EVENT_CANCEL_LISTENING);
     xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING);
 }
 
 void Application::CancelListening() {
-    manual_listen_hold_active_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(manual_listen_mutex_);
+        manual_listen_hold_active_.store(false, std::memory_order_release);
+    }
     xEventGroupClearBits(event_group_, MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING);
     xEventGroupSetBits(event_group_, MAIN_EVENT_CANCEL_LISTENING);
+}
+
+bool Application::ClearManualListenHoldIfMatching(uint64_t expected_gen) {
+    std::lock_guard<std::mutex> lock(manual_listen_mutex_);
+    if (manual_listen_generation_ != expected_gen) {
+        return false;
+    }
+    manual_listen_hold_active_.store(false, std::memory_order_release);
+    pending_manual_listening_ = false;
+    return true;
 }
 
 void Application::HandleToggleChatEvent() {
@@ -1176,6 +1202,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
         if (!protocol_->OpenAudioChannel()) {
             // Return to idle so the device is not stuck in the connecting
             // state (not every failure path reports a network error)
+            ClearManualListenHoldIfMatching(active_manual_listen_gen_);
             SetDeviceState(kDeviceStateIdle);
             return;
         }
@@ -1194,6 +1221,12 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
+    uint64_t hold_gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(manual_listen_mutex_);
+        hold_gen = manual_listen_generation_;
+        active_manual_listen_gen_ = hold_gen;
+    }
     auto state = GetDeviceState();
 
 #if CONFIG_BILIBILI_AUDIO_ENABLED
@@ -1209,9 +1242,11 @@ void Application::HandleStartListeningEvent() {
     }
 
     if (state == kDeviceStateActivating) {
+        ClearManualListenHoldIfMatching(hold_gen);
         SetDeviceState(kDeviceStateIdle);
         return;
     } else if (state == kDeviceStateWifiConfiguring) {
+        ClearManualListenHoldIfMatching(hold_gen);
         audio_service_.EnableAudioTesting(true);
         SetDeviceState(kDeviceStateAudioTesting);
         return;
@@ -1219,6 +1254,7 @@ void Application::HandleStartListeningEvent() {
 
     if (!protocol_) {
         ESP_LOGE(TAG, "Protocol not initialized");
+        ClearManualListenHoldIfMatching(hold_gen);
         return;
     }
 
@@ -1287,6 +1323,8 @@ void Application::HandleStartListeningEvent() {
         auto* display = Board::GetInstance().GetDisplay();
         display->SetStatus(Lang::Strings::PTT_LISTENING);
         display->SetEmotion("listening");
+    } else {
+        ClearManualListenHoldIfMatching(hold_gen);
     }
 }
 
@@ -1452,6 +1490,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
             // Return to idle so the device is not stuck in the connecting
             // state (not every failure path reports a network error), and
             // wake word detection is re-enabled by the idle state handler.
+            ClearManualListenHoldIfMatching(active_manual_listen_gen_);
             SetDeviceState(kDeviceStateIdle);
             return;
         }
@@ -2104,6 +2143,18 @@ bool Application::IsAmbientWakeActive() const {
 bool Application::IsIdleBusy() const {
     std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
     return idle_emotion_policy_.IsThinkingOrMcpBusy(NowMs());
+}
+
+bool Application::CanUsePowerSaveSleepEmotion() const {
+    if (GetDeviceState() != kDeviceStateIdle) {
+        return false;
+    }
+    const bool is_music = IsBilibiliActive();
+    const bool channel_opened = protocol_ && protocol_->IsAudioChannelOpened();
+    const bool ambient_wake_active = IsAmbientWakeActive();
+    std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+    return idle_emotion_policy_.ShouldAllowPowerSaveSleepEmotion(
+        NowMs(), is_music, channel_opened, ambient_wake_active);
 }
 
 void Application::OnMcpToolCallStarted() {

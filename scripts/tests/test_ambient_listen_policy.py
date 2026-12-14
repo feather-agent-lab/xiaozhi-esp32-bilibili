@@ -938,6 +938,48 @@ static void TestOnsetEnergyGateAndZeroDurationRegression() {
     assert(policy.GetPhase() == AmbientPhase::kOpeningChannel);
 }
 
+static void TestUnpairedManualListenDisconnectClearsHoldAndRecoversAmbient() {
+    // Regression for S9B-1b (2.5.0.21 Fix #1):
+    // StartListening() leaves manual_listen_hold_active=true while in Listening.
+    // When the WebSocket unexpectedly closes without StopListening()/CancelListening(),
+    // Application::OnAudioChannelClosed clears manual_listen_hold_active_ BEFORE calling
+    // OnChannelClosed/SyncAmbientEnvironment. Ambient wake must enter post-close cooldown
+    // and return to kMonitoring within <= 5000 ms (exact post-close cooldown = 3000 ms).
+    AmbientListenPolicy policy;
+    auto ctx = MakeIdleWsCtx(/*channel_opened=*/false);
+    policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // Preempt ambient for manual StartListening() -> Connecting/Listening with hold active.
+    policy.OnPreempted(2000, ctx);
+    ctx.is_idle = false;
+    ctx.channel_opened = true;
+    ctx.manual_listen_hold_active = true;
+    policy.OnEnvironmentChanged(2000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    // Unexpected WS disconnect: Application clears manual_listen_hold_active=false BEFORE
+    // OnChannelClosed(now, ctx) and transitioning to kDeviceStateIdle!
+    ctx.channel_opened = false;
+    ctx.manual_listen_hold_active = false;
+    auto close_actions = policy.OnChannelClosed(5000, ctx);
+    assert(!close_actions.open_channel);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    // SetDeviceState(kDeviceStateIdle) -> SyncAmbientEnvironment() sees hold=false!
+    ctx.is_idle = true;
+    policy.OnEnvironmentChanged(5010, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    assert(policy.ShouldRunFastTimer());
+
+    // Still in 3s post-close cooldown at 7999 ms, then recovers at 8000 ms (<= 5000 ms)!
+    policy.OnTick(7999, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    policy.OnTick(8000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(policy.GetStatus(8000).monitoring_now);
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "Usage: %s <case>\n", argv[0]);
@@ -978,6 +1020,8 @@ int main(int argc, char** argv) {
         TestBilibiliNaturalFinishAndInterruptMusicRecovery();
     } else if (std::strcmp(name, "onset_energy_gate") == 0) {
         TestOnsetEnergyGateAndZeroDurationRegression();
+    } else if (std::strcmp(name, "unpaired_ptt_disconnect") == 0) {
+        TestUnpairedManualListenDisconnectClearsHoldAndRecoversAmbient();
     } else {
         std::fprintf(stderr, "Unknown case: %s\n", name);
         return 2;
@@ -1094,6 +1138,9 @@ class AmbientListenPolicyHostTests(unittest.TestCase):
 
     def test_onset_energy_gate_prevents_zero_duration_ambient_uploads(self):
         self._run_case("onset_energy_gate")
+
+    def test_unpaired_manual_listen_disconnect_clears_hold_and_recovers_ambient(self):
+        self._run_case("unpaired_ptt_disconnect")
 
 
 class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
@@ -1230,6 +1277,39 @@ class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
         self.assertIn("ctx.ambient_onset_has_energy = audio_service_.HasAmbientOnsetEnergy();", app_cc)
         self.assertIn("SetIdleExternalChannelGraceMs(", app_cc)
         self.assertIn("still_inactive_session = !ambient_policy_.IsSessionActive();", app_cc)
+
+        # Fix #1 (2.5.0.21): OnAudioChannelClosed must clear stale manual_listen_hold_active_
+        # and pending_manual_listening_ BEFORE BuildAmbientContext() and SetDeviceState(Idle),
+        # guarded by manual_listen_generation_ so a concurrent fresh StartListening() is preserved.
+        clear_fn = re.search(
+            r"bool Application::ClearManualListenHoldIfMatching\(uint64_t expected_gen\)\s*\{.*?\n\}",
+            app_cc,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(clear_fn, "ClearManualListenHoldIfMatching not found")
+        clear_body = clear_fn.group(0)
+        self.assertIn("manual_listen_generation_ != expected_gen", clear_body)
+        self.assertIn("manual_listen_hold_active_.store(false", clear_body)
+        self.assertIn("pending_manual_listening_ = false;", clear_body)
+
+        closed_idx = app_cc.index("protocol_->OnAudioChannelClosed(")
+        closed_snippet = app_cc[closed_idx : closed_idx + 2800]
+        clear_pos = closed_snippet.index("ClearManualListenHoldIfMatching(active_manual_listen_gen_);")
+        build_ctx_pos = closed_snippet.index("const auto ctx = BuildAmbientContext();")
+        idle_pos = closed_snippet.index("SetDeviceState(kDeviceStateIdle);")
+        self.assertLess(clear_pos, build_ctx_pos)
+        self.assertLess(build_ctx_pos, idle_pos)
+
+        # OpenAudioChannel() failure in ContinueOpenAudioChannel / ContinueWakeWordInvoke
+        # must also release the manual hold before returning to Idle.
+        for fn_name in ("ContinueOpenAudioChannel", "ContinueWakeWordInvoke"):
+            fn_match = re.search(
+                rf"void Application::{fn_name}\([^)]*\)\s*\{{.*?\n\}}",
+                app_cc,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(fn_match, f"{fn_name} not found")
+            self.assertIn("ClearManualListenHoldIfMatching(active_manual_listen_gen_);", fn_match.group(0))
 
     def test_cores3_registers_ambient_mcp_tools_with_nvs_privacy_guard(self):
         board_cc = (CORES3_DIR / "m5stack_core_s3.cc").read_text(encoding="utf-8")

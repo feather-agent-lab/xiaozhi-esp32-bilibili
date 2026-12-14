@@ -138,6 +138,8 @@ public:
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool UpgradeAssets(const std::string& url, const std::string& sha256);
     bool CanEnterSleepMode();
+    bool CanUsePowerSaveSleepEmotion() const;
+    void RefreshIdleEmotion(bool force = false);
     void SendMcpMessage(const std::string& payload);
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
@@ -198,6 +200,9 @@ private:
     bool pending_listening_start_ =
         false;  // Waiting for playback to drain before starting listening (auto mode)
     std::atomic<bool> manual_listen_hold_active_{false};
+    mutable std::mutex manual_listen_mutex_;
+    uint64_t manual_listen_generation_{0};
+    uint64_t active_manual_listen_gen_{0};
     std::atomic<uint64_t> audio_channel_generation_{0};
     bool pending_manual_listening_ = false;
     int clock_ticks_ = 0;
@@ -243,9 +248,9 @@ private:
     bool IsAmbientWakeActive() const;
     bool IsIdleBusy() const;
     AmbientContext BuildAmbientContext() const;
+    bool ClearManualListenHoldIfMatching(uint64_t expected_gen);
     const char* GetIdleStatusText() const;
     void RefreshIdleStatusBar();
-    void RefreshIdleEmotion(bool force = false);
     void OnMcpToolCallStarted();
     void OnMcpToolCallFinished();
     void UpdateAmbientTimer();

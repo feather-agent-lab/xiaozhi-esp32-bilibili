@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MAIN_DIR = ROOT / "main"
 APPLICATION_CC = MAIN_DIR / "application.cc"
 LCD_DISPLAY_CC = MAIN_DIR / "display" / "lcd_display.cc"
+CORES3_BOARD_CC = MAIN_DIR / "boards" / "m5stack" / "core-s3" / "m5stack_core_s3.cc"
 
 
 IDLE_EMOTION_POLICY_TEST_DRIVER = r"""
@@ -185,12 +186,41 @@ static void TestAmbientWakeActiveAndTrueOfflineSleepySettle() {
     assert(std::string_view(close_policy.Evaluate(1800, false, false, false)) == "sleepy");
 }
 
+static void TestPowerSaveSleepEmotionPolicy() {
+    // Regression for 2.5.0.21 Fix #2:
+    // Battery PowerSaveTimer (60s idle) must obey IdleEmotionPolicy and NEVER force
+    // "sleepy" when ambient_wake, music, open audio channel, or thinking/MCP busy is active.
+    IdleEmotionPolicy policy(15000, 600);
+
+    // Offline idle with ambient_wake ON -> MUST forbid sleepy even after hours!
+    assert(!policy.ShouldAllowPowerSaveSleepEmotion(60000, false, false, /*ambient_wake=*/true));
+    assert(!policy.ShouldAllowPowerSaveSleepEmotion(3600000, false, false, /*ambient_wake=*/true));
+
+    // Offline idle with music active -> MUST forbid sleepy!
+    assert(!policy.ShouldAllowPowerSaveSleepEmotion(60000, /*music=*/true, false, false));
+
+    // Open audio channel -> MUST forbid sleepy!
+    assert(!policy.ShouldAllowPowerSaveSleepEmotion(60000, false, /*channel_opened=*/true, false));
+
+    // Thinking / MCP busy -> MUST forbid sleepy!
+    policy.OnListeningStopped(60000);
+    assert(!policy.ShouldAllowPowerSaveSleepEmotion(61000, false, false, false));
+    policy.OnTtsStarted();
+    policy.OnMcpToolCallStarted(62000);
+    assert(!policy.ShouldAllowPowerSaveSleepEmotion(62500, false, false, false));
+    policy.OnMcpToolCallFinished(63000, /*channel_opened=*/false);
+
+    // True offline idle with ambient_wake OFF, no music, no channel, not busy -> allow sleepy!
+    assert(policy.ShouldAllowPowerSaveSleepEmotion(64000, false, false, false));
+}
+
 int main() {
     TestResolveIdleEmotionTruthTable();
     TestListeningStopThinkingNeverFlashesSleepy();
     TestMcpToolCallAndSecondRoundThinkingNeverFlashesSleepy();
     TestBilibiliDeferredOpenBufferingAndIntroGapNeverFlashesSleepy();
     TestAmbientWakeActiveAndTrueOfflineSleepySettle();
+    TestPowerSaveSleepEmotionPolicy();
     std::printf("IdleEmotionPolicy host tests passed!\n");
     return 0;
 }
@@ -354,6 +384,29 @@ class P4MiaoMiaoStateHooksTests(unittest.TestCase):
         self.assertIn("material_symbols_get_utf8(emotion)", body)
         self.assertIn('GetEmojiImage("neutral")', body)
         self.assertIn('noto_emoji_get_utf8("neutral")', body)
+
+
+    def test_cores3_power_save_timer_respects_idle_emotion_policy(self):
+        board_src = CORES3_BOARD_CC.read_text(encoding="utf-8")
+        pst_match = re.search(
+            r"void InitializePowerSaveTimer\(\)\s*\{.*?\n    \}",
+            board_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(pst_match, "CoreS3 InitializePowerSaveTimer not found")
+        pst_body = pst_match.group(0)
+        # Enter sleep must check CanUsePowerSaveSleepEmotion() before calling SetPowerSaveMode(true),
+        # keep backlight dimming (brightness 10) + restore, and route ambient_wake/exit via RefreshIdleEmotion.
+        self.assertIn("app.CanUsePowerSaveSleepEmotion()", pst_body)
+        self.assertIn("GetDisplay()->SetPowerSaveMode(true);", pst_body)
+        self.assertIn("app.RefreshIdleEmotion(/*force=*/true);", pst_body)
+        self.assertIn("GetBacklight()->SetBrightness(10);", pst_body)
+        self.assertIn("GetBacklight()->RestoreBrightness();", pst_body)
+        self.assertNotIn("SetPowerSaveMode(false)", pst_body)
+
+        # Application::CanUsePowerSaveSleepEmotion must delegate to IdleEmotionPolicy.
+        self.assertIn("bool Application::CanUsePowerSaveSleepEmotion() const", self.app_src)
+        self.assertIn("idle_emotion_policy_.ShouldAllowPowerSaveSleepEmotion(", self.app_src)
 
 
 if __name__ == "__main__":

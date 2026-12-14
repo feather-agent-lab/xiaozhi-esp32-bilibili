@@ -22,6 +22,7 @@
 #include "power_save_timer.h"
 #include "settings.h"
 #include "touch_guard.h"
+#include "touch_migration.h"
 #include "wifi_board.h"
 
 #define TAG "M5StackCoreS3Board"
@@ -132,6 +133,7 @@ private:
     esp_timer_handle_t touchpad_timer_;
     PowerSaveTimer* power_save_timer_;
     CoreS3TouchGuard touch_guard_;
+    int32_t touch_config_version_ = 0;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -237,11 +239,18 @@ private:
         constexpr bool kDefaultAmbientWakeEnabled = false;
 #endif
 
+        const auto version = ReadCoreS3TouchConfigVersion();
+        if (!version) {
+            ESP_LOGE(TAG, "Cannot read %s (%s); skipping migration", kCoreS3TouchConfigVersionKey,
+                     esp_err_to_name(version.error()));
+            return;
+        }
+        touch_config_version_ = *version;
         std::string saved_mode;
         CoreS3PersistedTouchConfig persisted;
-        {
-            Settings settings("cores3_touch", false);
-            persisted.saved_version = settings.GetInt(kCoreS3TouchConfigVersionKey, 0);
+        persisted.saved_version = touch_config_version_;
+        if (persisted.saved_version >= kCoreS3TouchConfigVersion) {
+            Settings settings(kCoreS3TouchNamespace, false);
             saved_mode = settings.GetString("touch_mode", "");
             persisted.saved_mode = saved_mode;
             persisted.saved_long_press_ms = settings.GetInt("long_press_ms", 0);
@@ -252,45 +261,14 @@ private:
         const auto resolved = ResolveCoreS3TouchConfig(
             persisted, kCompileDefaultMode, kCompileDefaultLongPressMs, kDefaultAmbientWakeEnabled);
 
-        if (resolved.migrated) {
-            {
-                Settings settings("cores3_touch", true);
-                settings.SetString("touch_mode", TouchChatModeToString(resolved.mode));
-                settings.SetInt("long_press_ms", resolved.long_press_ms);
-                settings.SetInt("edge_margin_x", resolved.edge_margin_x);
-                settings.SetInt("edge_margin_y", resolved.edge_margin_y);
-                settings.SetInt(kCoreS3TouchConfigVersionKey, resolved.config_version);
-            }
-            ESP_LOGI(TAG,
-                     "Migrated cores3_touch NVS config (ver %ld -> %ld): legacy_mode=%s "
-                     "legacy_margin=%ldx%ld -> mode=%s, long_press_ms=%ld, edge_margin=%ldx%ld",
+        if (!CommitCoreS3TouchMigration(resolved)) {
+            ESP_LOGE(TAG, "Touch migration incomplete; retry on next boot");
+        } else if (resolved.migrated) {
+            touch_config_version_ = resolved.config_version;
+            ESP_LOGI(TAG, "Migrated cores3_touch (ver %ld -> %ld), ambient_wake sync=%d",
                      static_cast<long>(persisted.saved_version),
-                     static_cast<long>(resolved.config_version),
-                     saved_mode.empty() ? "<unset>" : saved_mode.c_str(),
-                     static_cast<long>(persisted.saved_edge_margin_x),
-                     static_cast<long>(persisted.saved_edge_margin_y),
-                     TouchChatModeToString(resolved.mode),
-                     static_cast<long>(resolved.long_press_ms),
-                     static_cast<long>(resolved.edge_margin_x),
-                     static_cast<long>(resolved.edge_margin_y));
-
-            if (resolved.should_sync_default_ambient_wake) {
-                Settings audio_settings("audio", true);
-                const std::string prev_ambient = audio_settings.GetString("ambient_mode", "");
-                if (prev_ambient != "ambient_wake") {
-                    audio_settings.SetString("ambient_mode", "ambient_wake");
-                    ESP_LOGI(TAG,
-                             "Synced audio/ambient_mode NVS (%s -> ambient_wake) during "
-                             "touch_cfg_ver=%ld migration",
-                             prev_ambient.empty() ? "<unset>" : prev_ambient.c_str(),
-                             static_cast<long>(resolved.config_version));
-                } else {
-                    ESP_LOGI(TAG,
-                             "Confirmed audio/ambient_mode NVS is ambient_wake during "
-                             "touch_cfg_ver=%ld migration",
-                             static_cast<long>(resolved.config_version));
-                }
-            }
+                     static_cast<long>(touch_config_version_),
+                     resolved.should_sync_default_ambient_wake);
         }
 
         touch_guard_.SetMode(resolved.mode);
@@ -303,7 +281,7 @@ private:
                  "Touchpad guard initialized: mode=%s, cfg_ver=%ld, long_press_ms=%ld, "
                  "edge_margin=%ldx%ld, idle_ext_grace_ms=%lld",
                  TouchChatModeToString(touch_guard_.GetMode()),
-                 static_cast<long>(resolved.config_version),
+                 static_cast<long>(touch_config_version_),
                  static_cast<long>(touch_guard_.GetLongPressMs()),
                  static_cast<long>(touch_guard_.GetEdgeMarginX()),
                  static_cast<long>(touch_guard_.GetEdgeMarginY()),
@@ -360,7 +338,7 @@ private:
         cJSON_AddNumberToObject(response, "max_hold_ms", CoreS3TouchGuard::GetPttMaxHoldMs());
         cJSON_AddNumberToObject(response, "screen_width", touch_guard_.GetScreenWidth());
         cJSON_AddNumberToObject(response, "screen_height", touch_guard_.GetScreenHeight());
-        cJSON_AddNumberToObject(response, "config_version", kCoreS3TouchConfigVersion);
+        cJSON_AddNumberToObject(response, "config_version", touch_config_version_);
         cJSON_AddBoolToObject(response, "boot_wifi_config_tap", true);
         return response;
     }
@@ -436,25 +414,24 @@ private:
                 }
 
                 {
-                    Settings settings("cores3_touch", true);
+                    // Only the boot migration may advance touch_cfg_ver, never an MCP edit.
+                    Settings settings(kCoreS3TouchNamespace, true);
                     settings.SetString("touch_mode", TouchChatModeToString(*parsed_mode));
                     settings.SetInt("long_press_ms", touch_guard_.GetLongPressMs());
                     settings.SetInt("edge_margin_x", touch_guard_.GetEdgeMarginX());
                     settings.SetInt("edge_margin_y", touch_guard_.GetEdgeMarginY());
-                    settings.SetInt(kCoreS3TouchConfigVersionKey, kCoreS3TouchConfigVersion);
                 }
                 Application::GetInstance().SetIdleExternalChannelGraceMs(
                     ResolveCoreS3IdleExternalChannelGraceMs(*parsed_mode));
-                ESP_LOGI(TAG,
-                         "Touchpad mode updated via MCP: mode=%s, cfg_ver=%ld, long_press_ms=%ld, "
-                         "edge_margin=%ldx%ld, idle_ext_grace_ms=%lld",
-                         TouchChatModeToString(*parsed_mode),
-                         static_cast<long>(kCoreS3TouchConfigVersion),
-                         static_cast<long>(touch_guard_.GetLongPressMs()),
-                         static_cast<long>(touch_guard_.GetEdgeMarginX()),
-                         static_cast<long>(touch_guard_.GetEdgeMarginY()),
-                         static_cast<long long>(
-                             ResolveCoreS3IdleExternalChannelGraceMs(*parsed_mode)));
+                ESP_LOGI(
+                    TAG,
+                    "Touchpad mode updated via MCP: mode=%s, cfg_ver=%ld, long_press_ms=%ld, "
+                    "edge_margin=%ldx%ld, idle_ext_grace_ms=%lld",
+                    TouchChatModeToString(*parsed_mode), static_cast<long>(touch_config_version_),
+                    static_cast<long>(touch_guard_.GetLongPressMs()),
+                    static_cast<long>(touch_guard_.GetEdgeMarginX()),
+                    static_cast<long>(touch_guard_.GetEdgeMarginY()),
+                    static_cast<long long>(ResolveCoreS3IdleExternalChannelGraceMs(*parsed_mode)));
 
                 cJSON* response = BuildTouchpadStatusJson();
                 if (response == nullptr) {

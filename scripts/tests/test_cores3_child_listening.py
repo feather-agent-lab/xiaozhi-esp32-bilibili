@@ -706,6 +706,186 @@ int main() {
 """
 
 
+# B05: run the firmware's actual NVS calls, not a second implementation of the migration.
+FAKE_NVS_HEADER = r"""
+#pragma once
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <variant>
+#include <vector>
+
+using esp_err_t = int;
+constexpr int ESP_OK = 0, ESP_FAIL = -1, ESP_ERR_NVS_NOT_FOUND = 1;
+enum nvs_open_mode_t { NVS_READONLY, NVS_READWRITE };
+
+namespace nvs {
+using Value = std::variant<int32_t, std::string>;
+using Values = std::map<std::string, Value>;
+using Flash = std::map<std::string, Values>;
+
+// A reboot keeps only flash, discarding all open handles and uncommitted buffers.
+// Model both individual sets reaching flash immediately and writes deferred to commit.
+struct Trace {
+    Flash flash;
+    std::vector<Flash> cuts;
+    std::vector<Flash> commits;
+    bool immediate = false;
+    int calls = 0;
+    int fail_at = 0;
+    bool Fail() { return ++calls == fail_at; }
+};
+inline Trace trace;
+
+struct Handle {
+    std::string ns;
+    nvs_open_mode_t mode;
+    Values buffer;
+
+    esp_err_t get_item(const char* key, int32_t& out) {
+        if (trace.Fail()) return ESP_FAIL;
+        if (!buffer.contains(key)) return ESP_ERR_NVS_NOT_FOUND;
+        out = std::get<int32_t>(buffer.at(key));
+        return ESP_OK;
+    }
+    esp_err_t Set(const char* key, Value value) {
+        assert(mode == NVS_READWRITE);
+        if (trace.Fail()) return ESP_FAIL;
+        buffer[key] = value;
+        if (trace.immediate) trace.flash[ns] = buffer;
+        trace.cuts.push_back(trace.flash);
+        return ESP_OK;
+    }
+    esp_err_t set_item(const char* key, int32_t value) { return Set(key, value); }
+    esp_err_t set_string(const char* key, const char* value) { return Set(key, std::string(value)); }
+    esp_err_t commit() {
+        assert(mode == NVS_READWRITE);
+        if (trace.Fail()) return ESP_FAIL;
+        trace.flash[ns] = buffer;
+        trace.commits.push_back(trace.flash);
+        trace.cuts.push_back(trace.flash);
+        return ESP_OK;
+    }
+};
+
+inline auto open_nvs_handle(const char* ns, nvs_open_mode_t mode, esp_err_t* err = nullptr)
+    -> std::unique_ptr<Handle> {
+    if (trace.Fail()) {
+        if (err) *err = ESP_FAIL;
+        return nullptr;
+    }
+    if (mode == NVS_READONLY && !trace.flash.contains(ns)) {
+        if (err) *err = ESP_ERR_NVS_NOT_FOUND;
+        return nullptr;
+    }
+    if (err) *err = ESP_OK;
+    auto handle = std::make_unique<Handle>(ns, mode, trace.flash[ns]);
+    if (mode == NVS_READWRITE) trace.cuts.push_back(trace.flash);
+    return handle;
+}
+}  // namespace nvs
+"""
+
+
+TOUCH_MIGRATION_TEST_DRIVER = r"""
+#include <cstdio>
+#include "touch_migration.h"
+
+using nvs::Flash;
+
+static nvs::Trace Boot(const Flash& image, bool sync, bool immediate, int fail_at = 0) {
+    auto& trace = nvs::trace;
+    trace = {};
+    trace.flash = image;
+    trace.immediate = immediate;
+    trace.fail_at = fail_at;
+    const auto version = ReadCoreS3TouchConfigVersion();
+    bool ok = false;
+    if (version) {
+        CoreS3PersistedTouchConfig persisted;
+        persisted.saved_version = *version;
+        const auto resolved = ResolveCoreS3TouchConfig(
+            persisted, TouchChatMode::kMusicInterruptOnly, 1500, sync);
+        ok = CommitCoreS3TouchMigration(resolved);
+    }
+    assert(ok == (fail_at == 0));
+    if (fail_at) assert(trace.calls == fail_at);  // no advancing after any NVS error
+    return trace;
+}
+
+static void TestAllPowerCuts(const Flash& legacy, bool sync, bool immediate) {
+    // 1. Normal boot. 2. Touch committed, audio unchanged. 3. Audio committed, still pre-v2.
+    Flash expected = legacy;
+    auto& touch = expected["cores3_touch"];
+    touch["touch_mode"] = "music_interrupt_only";
+    touch["long_press_ms"] = 1500;
+    touch["edge_margin_x"] = 20;
+    touch["edge_margin_y"] = 18;
+    std::vector<Flash> steps{expected};
+    if (sync) {
+        expected["audio"]["ambient_mode"] = "ambient_wake";
+        steps.push_back(expected);
+    }
+    touch["touch_cfg_ver"] = 2;
+    steps.push_back(expected);
+
+    const auto boot = Boot(legacy, sync, immediate);
+    assert(boot.commits == steps);
+    assert(boot.flash == expected);
+    // Reboot from every durable image, including both gaps and every partial touch write.
+    for (const auto& cut : boot.cuts) {
+        assert(Boot(cut, sync, immediate).flash == expected);
+    }
+    // Also fail each open/read/set/commit. An unsuccessful audio commit must block v2,
+    // even if the new ambient_mode was already visible before commit().
+    for (int op = 1; op <= boot.calls; ++op) {
+        const auto failed = Boot(legacy, sync, immediate, op);
+        assert(Boot(failed.flash, sync, immediate).flash == expected);
+    }
+}
+
+static void TestUserChoices(const Flash& legacy) {
+    // 4. Neither an explicit off alone nor a subsequent MCP touch edit is a retry marker.
+    auto user = Boot(legacy, true, true).flash;
+    user["audio"]["ambient_mode"] = "off";
+    for (auto mode : {"music_interrupt_only", "push_to_talk"}) {
+        user["cores3_touch"]["touch_mode"] = mode;
+        for (int version : {2, 3}) {
+            user["cores3_touch"]["touch_cfg_ver"] = version;
+            const auto reboot = Boot(user, true, true);
+            assert(reboot.flash == user && reboot.cuts.empty());
+            // An unreadable version must not be mistaken for v0.
+            for (int op : {1, 2}) {
+                const auto failed = Boot(user, true, true, op);
+                assert(failed.flash == user && failed.cuts.empty());
+            }
+        }
+    }
+}
+
+int main() {
+    Flash legacy{{"cores3_touch", {{"touch_mode", "push_to_talk"}, {"long_press_ms", 2400},
+                                   {"edge_margin_x", 0}, {"edge_margin_y", 0}}},
+                 {"audio", {{"ambient_mode", "off"}}}};
+    for (bool immediate : {false, true}) {
+        for (bool sync : {false, true}) {
+            TestAllPowerCuts({}, sync, immediate);  // no namespace yet
+            auto image = legacy;
+            TestAllPowerCuts(image, sync, immediate);  // missing version key
+            for (int version : {0, 1}) {
+                image["cores3_touch"]["touch_cfg_ver"] = version;
+                TestAllPowerCuts(image, sync, immediate);
+            }
+        }
+    }
+    TestUserChoices(legacy);
+    std::puts("CoreS3 B05 power-cut matrix passed!");
+}
+"""
+
+
 MINI_CJSON_HEADER = r"""
 #ifndef MINI_CJSON_H_
 #define MINI_CJSON_H_
@@ -1190,6 +1370,26 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             )
             self.assertIn("CoreS3TouchGuard host tests passed!", run_res.stdout)
 
+    def test_touch_migration_cross_namespace_power_cut_matrix(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "nvs_handle.hpp").write_text(FAKE_NVS_HEADER, encoding="utf-8")
+            src = tmp / "test_touch_migration.cc"
+            exe = tmp / "test_touch_migration"
+            src.write_text(TOUCH_MIGRATION_TEST_DRIVER, encoding="utf-8")
+            compile_res = subprocess.run(
+                [
+                    "g++", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+                    f"-I{tmp}", f"-I{CORES3_DIR}", str(src), "-o", str(exe),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compile_res.returncode, 0, compile_res.stderr)
+            result = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("CoreS3 B05 power-cut matrix passed!", result.stdout)
+
     def test_software_aec_ref(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             src = Path(tmpdir) / "test_software_aec_ref.cc"
@@ -1478,6 +1678,8 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             "default 18",
             "kCoreS3TouchConfigVersionKey",
             "kCoreS3TouchConfigVersion",
+            "ReadCoreS3TouchConfigVersion()",
+            "CommitCoreS3TouchMigration(resolved)",
             "ResolveCoreS3TouchConfig",
             "ResolveCoreS3IdleExternalChannelGraceMs",
             "SetIdleExternalChannelGraceMs",
@@ -1485,6 +1687,9 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             '"config_version"',
         ):
             self.assertIn(token, board_cc, f"Missing expected touch token in m5stack_core_s3.cc: {token}")
+
+        # MCP edits must never mark an interrupted boot migration complete.
+        self.assertNotIn("settings.SetInt(kCoreS3TouchConfigVersionKey", board_cc)
 
         app_h = (MAIN_DIR / "application.h").read_text(encoding="utf-8")
         for token in (

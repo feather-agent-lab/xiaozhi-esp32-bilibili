@@ -23,6 +23,7 @@ enum class TouchAction : uint8_t {
     kPttCommit = 5,
     kPttCancel = 6,
     kInterruptMusic = 7,
+    kDismissDrawing = 8,
 };
 
 inline constexpr int32_t kCoreS3ShortTapMaxMs = 500;
@@ -208,7 +209,9 @@ inline CoreS3ResolvedTouchConfig ResolveCoreS3TouchConfig(
 //    preventing Wi-Fi provisioning lockout.
 // 2. In kMusicInterruptOnly mode (default for ambient listening):
 //    - Never interrupts AI speech (kDeviceStateSpeaking) and never interferes
-//      with idle / ambient / listening states (always returns kNone);
+//      with idle / ambient / listening states. A visible drawing may be
+//      dismissed without sending *any* audio/chat event; the action is tied
+//      to the same drawing generation for the whole press;
 //    - Only when is_music_playing == true, applies the same 4-layer edge-guard
 //      (default 20x18 px margins, strict center landing, single-finger only,
 //      120 ms steady hold debounce) and fires kInterruptMusic ONCE, latched
@@ -300,6 +303,7 @@ public:
         started_in_boot_ = false;
         started_in_center_ = false;
         started_while_music_playing_ = false;
+        drawing_at_press_ = 0;
         touch_start_ms_ = 0;
         ptt_started_ms_ = 0;
         release_start_ms_ = -1;
@@ -307,7 +311,7 @@ public:
     }
 
     TouchAction Update(int touch_count, int x, int y, int64_t now_ms, bool is_starting_state,
-                       bool is_music_playing = false) {
+                       bool is_music_playing = false, uint32_t drawing_generation = 0) {
         if (touch_count > 0) {
             if (!active_) {
                 active_ = true;
@@ -316,6 +320,7 @@ public:
                 started_in_boot_ = is_starting_state;
                 started_in_center_ = IsInCenterSafeZone(x, y);
                 started_while_music_playing_ = is_music_playing;
+                drawing_at_press_ = is_music_playing ? 0 : drawing_generation;
                 long_press_fired_ = false;
                 music_interrupt_fired_ = false;
                 ptt_active_ = false;
@@ -329,7 +334,8 @@ public:
                         invalidated_ = true;
                     }
                 } else if (!is_starting_state && init_mode == TouchChatMode::kMusicInterruptOnly) {
-                    if (!is_music_playing || touch_count >= 2 || !started_in_center_) {
+                    if ((!is_music_playing && !drawing_at_press_) || touch_count >= 2 ||
+                        !started_in_center_) {
                         invalidated_ = true;
                     }
                 }
@@ -383,8 +389,10 @@ public:
                 if (music_interrupt_fired_ || invalidated_) {
                     return TouchAction::kNone;
                 }
-                if (!started_while_music_playing_ || !is_music_playing || touch_count >= 2 ||
-                    !started_in_center_) {
+                const bool same_music = started_while_music_playing_ && is_music_playing;
+                const bool same_drawing = !is_music_playing && drawing_at_press_ &&
+                                          drawing_at_press_ == drawing_generation;
+                if ((!same_music && !same_drawing) || touch_count >= 2 || !started_in_center_) {
                     invalidated_ = true;
                     return TouchAction::kNone;
                 }
@@ -395,7 +403,7 @@ public:
                 if ((now_ms - touch_start_ms_) >= kCoreS3PttPressDebounceMs) {
                     music_interrupt_fired_ = true;
                     invalidated_ = true;
-                    return TouchAction::kInterruptMusic;
+                    return same_music ? TouchAction::kInterruptMusic : TouchAction::kDismissDrawing;
                 }
                 return TouchAction::kNone;
             }
@@ -510,6 +518,7 @@ private:
     bool started_in_boot_ = false;
     bool started_in_center_ = false;
     bool started_while_music_playing_ = false;
+    uint32_t drawing_at_press_ = 0;
     bool has_shown_hint_ = false;
     int64_t touch_start_ms_ = 0;
     int64_t ptt_started_ms_ = 0;

@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+class DrawingOverlay;
 class LvglFont;
 class LvglImage;
 
@@ -75,6 +76,7 @@ public:
     }
     virtual void LoadAssets() {}
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image);
+    virtual DrawingOverlay* GetDrawingOverlay() { return nullptr; }
     virtual bool SetTextFont(std::shared_ptr<LvglFont> text_font) {
         (void)text_font;
         return false;

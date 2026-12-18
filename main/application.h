@@ -133,6 +133,11 @@ public:
      */
     void InterruptMusicPlayback();
 
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+    uint32_t VisibleDrawingGeneration() const;
+    void DismissDrawingByTouch(uint32_t generation);
+#endif
+
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
@@ -244,6 +249,7 @@ private:
 
     static int64_t NowMs();
     bool IsBilibiliActive() const;
+    bool IsDrawingBusy() const;
     bool IsAmbientSessionActive() const;
     bool IsAmbientWakeActive() const;
     bool IsIdleBusy() const;

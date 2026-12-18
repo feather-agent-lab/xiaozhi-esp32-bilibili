@@ -97,7 +97,7 @@ static bool gif_can_use_rgb565(const gd_GIF* gif, uint16_t width, uint16_t heigh
                     return false;
                 }
                 uint8_t blk_sz = raw[pos++];
-                if (blk_sz == 0 || !scan_has_bytes(gif, pos, blk_sz)) {
+                if (blk_sz != 4 || !scan_has_bytes(gif, pos, 5) || raw[pos + 4] != 0) {
                     return false;
                 }
                 uint8_t rdit = raw[pos];
@@ -110,6 +110,20 @@ static bool gif_can_use_rgb565(const gd_GIF* gif, uint16_t width, uint16_t heigh
                     return false;
                 }
             } else {
+                /* Keep the bounded scan in sync with the decoder's fixed-size
+                 * extension reads before accepting downloaded RGB565 media. */
+                if (label == 0xFF) {
+                    if (!scan_has_bytes(gif, pos, 12) || raw[pos] != 11) {
+                        return false;
+                    }
+                    if (memcmp(raw + pos + 1, "NETSCAPE", 8) == 0 &&
+                        (!scan_has_bytes(gif, pos, 17) || raw[pos + 12] != 3 ||
+                         raw[pos + 13] != 1 || raw[pos + 16] != 0)) {
+                        return false;
+                    }
+                } else if (label == 0x01 && (!scan_has_bytes(gif, pos, 13) || raw[pos] != 12)) {
+                    return false;
+                }
                 if (!scan_skip_sub_blocks(gif, &pos)) {
                     return false;
                 }
@@ -125,7 +139,8 @@ static bool gif_can_use_rgb565(const gd_GIF* gif, uint16_t width, uint16_t heigh
             uint8_t fisrz = raw[pos + 8];
             pos += 9;
 
-            if (frame_count == 0 && (fx != 0 || fy != 0 || fw != width || fh != height)) {
+            if (fw == 0 || fh == 0 || fx + fw > width || fy + fh > height ||
+                (frame_count == 0 && (fx != 0 || fy != 0 || fw != width || fh != height))) {
                 return false;
             }
             frame_count++;
@@ -137,8 +152,8 @@ static bool gif_can_use_rgb565(const gd_GIF* gif, uint16_t width, uint16_t heigh
                 }
                 pos += lct_bytes;
             }
-            /* Skip LZW minimum code size byte + image data sub-blocks. */
-            if (!scan_has_bytes(gif, pos, 1)) {
+            /* Check LZW minimum code size byte + image data sub-blocks. */
+            if (!scan_has_bytes(gif, pos, 2) || raw[pos] < 2 || raw[pos] > 8 || raw[pos + 1] == 0) {
                 return false;
             }
             pos += 1;
@@ -584,7 +599,7 @@ finish:
     if (!sub_done) {
         discard_sub_blocks(gif);
     }
-    return ret;
+    return frm_off == frm_size ? ret : -1;
 }
 
 /* Read image.
@@ -822,6 +837,9 @@ static bool f_gif_open(gd_GIF* gif, const void* path, size_t data_size, bool is_
 
 static inline uint8_t f_gif_read_u8(gd_GIF* gif) {
     if (!gif->is_file) {
+        if (!scan_has_bytes(gif, gif->f_rw_p, 1)) {
+            return 0;
+        }
         return ((const uint8_t*)gif->data)[gif->f_rw_p++];
     }
     uint8_t b = 0;
@@ -832,6 +850,9 @@ static inline uint8_t f_gif_read_u8(gd_GIF* gif) {
 static void f_gif_read(gd_GIF* gif, void* buf, size_t len) {
     if (gif->is_file) {
         lv_fs_read(&gif->fd, buf, len, NULL);
+    } else if (!scan_has_bytes(gif, gif->f_rw_p, len)) {
+        memset(buf, 0, len);
+        gif->f_rw_p = gif->data_size;
     } else {
         memcpy(buf, &gif->data[gif->f_rw_p], len);
         gif->f_rw_p += (uint32_t)len;

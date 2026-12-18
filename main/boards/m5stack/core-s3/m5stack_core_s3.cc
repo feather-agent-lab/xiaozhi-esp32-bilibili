@@ -363,7 +363,7 @@ private:
             "self.touchpad.set_mode",
             "Set the CoreS3 touchscreen chat trigger mode to prevent accidental child touches.\n"
             "Valid `mode` values: `music_interrupt_only` (center-zone 4-layer edge/palm guard "
-            "interrupts Bilibili music playback only; never interrupts speech or ambient "
+            "stops Bilibili music or dismisses a drawing; never interrupts speech or ambient "
             "listening), `push_to_talk` (center-zone hold to speak with 4-layer edge and palm "
             "guard), `long_press` (continuous single-finger hold), `disabled` (voice wake only), "
             "or `short_tap` (legacy tap). Optional `edge_margin_x` (0-120 px, default 20) and "
@@ -584,9 +584,13 @@ private:
         const int64_t now_ms = esp_timer_get_time() / 1000;
         const bool is_starting = app.GetDeviceState() == kDeviceStateStarting;
         const bool is_music_playing = app.IsBilibiliPlaying();
+        const auto drawing = app.VisibleDrawingGeneration();
 
         switch (touch_guard_.Update(touch_point.num, touch_point.x, touch_point.y, now_ms,
-                                    is_starting, is_music_playing)) {
+                                    is_starting, is_music_playing, drawing)) {
+            case TouchAction::kDismissDrawing:
+                app.DismissDrawingByTouch(drawing);
+                break;
             case TouchAction::kEnterWifiConfig:
                 ESP_LOGI(TAG, "Boot short tap detected, entering Wi-Fi config mode");
                 EnterWifiConfigMode();

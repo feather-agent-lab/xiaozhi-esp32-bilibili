@@ -12,6 +12,7 @@ struct IdleEmotionContext {
     bool is_thinking_or_mcp_busy = false;
     bool audio_channel_opened = false;
     bool ambient_wake_active = false;
+    bool drawing_busy = false;  // Includes download/replace, not just the visible view.
 };
 
 // Pure idle-emotion resolver aligned with the CoreS3 6-GIF MiaoMiao asset pack:
@@ -24,7 +25,8 @@ inline constexpr const char* ResolveIdleEmotion(const IdleEmotionContext& ctx) {
     if (ctx.is_music_active_or_pending) {
         return "music";
     }
-    if (ctx.is_thinking_or_mcp_busy || ctx.audio_channel_opened || ctx.ambient_wake_active) {
+    if (ctx.is_thinking_or_mcp_busy || ctx.audio_channel_opened || ctx.ambient_wake_active ||
+        ctx.drawing_busy) {
         return "neutral";
     }
     return "sleepy";
@@ -114,12 +116,14 @@ public:
     }
 
     IdleEmotionContext BuildContext(int64_t now_ms, bool is_music_active_or_pending,
-                                    bool audio_channel_opened, bool ambient_wake_active) const {
+                                    bool audio_channel_opened, bool ambient_wake_active,
+                                    bool drawing_busy = false) const {
         IdleEmotionContext ctx;
         ctx.is_music_active_or_pending = is_music_active_or_pending;
         ctx.is_thinking_or_mcp_busy = IsThinkingOrMcpBusy(now_ms);
         ctx.audio_channel_opened = audio_channel_opened;
         ctx.ambient_wake_active = ambient_wake_active;
+        ctx.drawing_busy = drawing_busy;
         return ctx;
     }
 
@@ -128,23 +132,25 @@ public:
     // Must strictly follow ResolveIdleEmotion(): forbidden while ambient_wake,
     // Bilibili music, an open audio channel, or thinking/MCP busy state is active.
     bool ShouldAllowPowerSaveSleepEmotion(int64_t now_ms, bool is_music_active_or_pending,
-                                          bool audio_channel_opened,
-                                          bool ambient_wake_active) const {
-        const IdleEmotionContext ctx = BuildContext(now_ms, is_music_active_or_pending,
-                                                    audio_channel_opened, ambient_wake_active);
+                                          bool audio_channel_opened, bool ambient_wake_active,
+                                          bool drawing_busy = false) const {
+        const IdleEmotionContext ctx =
+            BuildContext(now_ms, is_music_active_or_pending, audio_channel_opened,
+                         ambient_wake_active, drawing_busy);
         return std::string_view(ResolveIdleEmotion(ctx)) == "sleepy";
     }
 
-    const char* Evaluate(int64_t now_ms, bool is_music_active_or_pending,
-                         bool audio_channel_opened, bool ambient_wake_active) {
+    const char* Evaluate(int64_t now_ms, bool is_music_active_or_pending, bool audio_channel_opened,
+                         bool ambient_wake_active, bool drawing_busy = false) {
         if (response_pending_ && response_pending_since_ms_ >= 0 &&
             (now_ms - response_pending_since_ms_) >= thinking_timeout_ms_) {
             response_pending_ = false;
             response_pending_since_ms_ = -1;
         }
 
-        const IdleEmotionContext ctx = BuildContext(now_ms, is_music_active_or_pending,
-                                                    audio_channel_opened, ambient_wake_active);
+        const IdleEmotionContext ctx =
+            BuildContext(now_ms, is_music_active_or_pending, audio_channel_opened,
+                         ambient_wake_active, drawing_busy);
         const char* resolved = ResolveIdleEmotion(ctx);
         if (std::string_view(resolved) != "sleepy") {
             sleepy_candidate_since_ms_ = -1;

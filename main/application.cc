@@ -3,6 +3,9 @@
 #include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "board.h"
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+#include "drawing/drawing_overlay.h"
+#endif
 #include "cjson_utils.h"
 #include "display.h"
 #include "mcp_server.h"
@@ -182,6 +185,11 @@ void Application::Initialize() {
     // Add MCP common tools (only once during initialization)
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+    if (auto* overlay = display->GetDrawingOverlay()) {
+        overlay->RegisterTools([this] { return IsBilibiliActive(); });
+    }
+#endif
 #if CONFIG_BILIBILI_AUDIO_ENABLED
     RegisterBilibiliTools();
 #endif
@@ -411,6 +419,11 @@ void Application::Run() {
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+            if (auto* overlay = display->GetDrawingOverlay()) {
+                overlay->Tick();  // Also expire while speaking/listening, not just during idle.
+            }
+#endif
             display->UpdateStatusBar();
             HandleAmbientTickEvent();
             if (GetDeviceState() == kDeviceStateIdle && last_error_message_.empty()) {
@@ -1704,6 +1717,12 @@ void Application::RegisterBilibiliTools() {
                 }
                 return;
             }
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+            if (auto* overlay = Board::GetInstance().GetDisplay()->GetDrawingOverlay();
+                overlay && overlay->IsBusy()) {
+                overlay->Clear();  // Cancel even in-flight media before buffering music.
+            }
+#endif
             Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             SyncAmbientEnvironment();
             RefreshIdleEmotion(/*force=*/false);
@@ -2041,7 +2060,7 @@ bool Application::CanEnterSleepMode() {
     }
 #endif
 
-    if (IsAmbientSessionActive() || IsIdleBusy()) {
+    if (IsAmbientSessionActive() || IsIdleBusy() || IsDrawingBusy()) {
         return false;
     }
 
@@ -2130,6 +2149,33 @@ bool Application::IsBilibiliActive() const {
 #endif
 }
 
+bool Application::IsDrawingBusy() const {
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+    if (auto* overlay = Board::GetInstance().GetDisplay()->GetDrawingOverlay()) {
+        return overlay->IsBusy();
+    }
+#endif
+    return false;
+}
+
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+uint32_t Application::VisibleDrawingGeneration() const {
+    auto* overlay = Board::GetInstance().GetDisplay()->GetDrawingOverlay();
+    return overlay ? overlay->VisibleGeneration() : 0;
+}
+
+void Application::DismissDrawingByTouch(uint32_t generation) {
+    Schedule([this, generation] {
+        // Never toggle chat, interrupt speech or change the ambient session.
+        if (auto* overlay = Board::GetInstance().GetDisplay()->GetDrawingOverlay();
+            overlay && !IsBilibiliActive()) {
+            overlay->DismissByTouch(generation);
+            RefreshIdleEmotion();
+        }
+    });
+}
+#endif
+
 bool Application::IsAmbientSessionActive() const {
     std::lock_guard<std::mutex> lock(ambient_mutex_);
     return ambient_policy_.IsSessionActive();
@@ -2154,7 +2200,7 @@ bool Application::CanUsePowerSaveSleepEmotion() const {
     const bool ambient_wake_active = IsAmbientWakeActive();
     std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
     return idle_emotion_policy_.ShouldAllowPowerSaveSleepEmotion(
-        NowMs(), is_music, channel_opened, ambient_wake_active);
+        NowMs(), is_music, channel_opened, ambient_wake_active, IsDrawingBusy());
 }
 
 void Application::OnMcpToolCallStarted() {
@@ -2232,8 +2278,8 @@ void Application::RefreshIdleEmotion(bool force) {
     const char* emotion = nullptr;
     {
         std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
-        const char* next =
-            idle_emotion_policy_.Evaluate(now_ms, is_music, channel_opened, ambient_wake_active);
+        const char* next = idle_emotion_policy_.Evaluate(now_ms, is_music, channel_opened,
+                                                         ambient_wake_active, IsDrawingBusy());
         if (force || last_idle_emotion_ != next) {
             last_idle_emotion_ = next;
             emotion = next;

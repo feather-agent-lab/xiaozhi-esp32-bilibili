@@ -17,6 +17,9 @@
 #include <vector>
 
 #include "board.h"
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+#include "drawing/drawing_overlay.h"
+#endif
 
 #define TAG "LcdDisplay"
 
@@ -74,6 +77,9 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
     width_ = width;
     height_ = height;
 
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+    drawing_.reset(new (std::nothrow) DrawingOverlay(*this));
+#endif
     // Initialize LCD themes
     InitializeLcdThemes();
 
@@ -322,6 +328,11 @@ MipiLcdDisplay::MipiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel
 }
 
 LcdDisplay::~LcdDisplay() {
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+    if (drawing_) {
+        drawing_->Shutdown();
+    }
+#endif
     SetPreviewImage(nullptr);
 
     // Clean up GIF controller

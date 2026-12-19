@@ -6,6 +6,7 @@
 
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
+#include <sdkconfig.h>
 #include <atomic>
 #include <memory>
 
@@ -27,6 +28,9 @@ protected:
     lv_obj_t* emoji_label_ = nullptr;
     lv_obj_t* emoji_image_ = nullptr;
     std::unique_ptr<LvglGif> gif_controller_ = nullptr;
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+    std::unique_ptr<DrawingOverlay> drawing_;
+#endif
     lv_obj_t* emoji_box_ = nullptr;
     lv_obj_t* chat_message_label_ = nullptr;
     esp_timer_handle_t preview_timer_ = nullptr;
@@ -44,6 +48,9 @@ protected:
 
 public:
     ~LcdDisplay();
+#if CONFIG_BOARD_TYPE_M5STACK_CORE_S3
+    DrawingOverlay* GetDrawingOverlay() override { return drawing_.get(); }
+#endif
     virtual void SetEmotion(const char* emotion) override;
     virtual void SetChatMessage(const char* role, const char* content) override;
     virtual void ClearChatMessages() override;

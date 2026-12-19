@@ -1267,6 +1267,13 @@ endmenu
 menu "M5Stack CoreS3 Child Hands-Free Listening"
     depends on BOARD_TYPE_M5STACK_CORE_S3
 
+    config CORES3_DRAWING_URL_PREFIX
+        string "Allowed drawing media URL directory (HTTPS, trailing slash)"
+        default "https://www.ftrtec.top/drawing-media/v1/art/"
+        help
+            Only drawings from this exact URL directory are accepted. Empty disables downloads.
+            Use http://127.0.0.1: only for isolated loopback tests.
+
     config CORES3_CHILD_LISTENING_MODE
         bool "Enable CoreS3 child hands-free listening defaults"
         default n
